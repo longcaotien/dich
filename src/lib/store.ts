@@ -171,6 +171,21 @@ export async function cacheStore(k: string, v: string): Promise<void> {
   await tx("cache", "readwrite", (s) => s.put({ k, v, t: Date.now() } satisfies CacheEntry));
 }
 
+/** Ghi nhiều mục trong MỘT transaction (nhanh hơn nhiều so với ghi từng mục). */
+export async function cacheStoreMany(entries: [string, string][]): Promise<void> {
+  if (!entries.length) return;
+  const db = await openDb();
+  if (!db) return;
+  await new Promise<void>((resolve) => {
+    const t = db.transaction("cache", "readwrite");
+    const store = t.objectStore("cache");
+    const t0 = Date.now();
+    for (const [k, v] of entries) store.put({ k, v, t: t0 } satisfies CacheEntry);
+    t.oncomplete = () => resolve();
+    t.onerror = t.onabort = () => resolve();
+  });
+}
+
 /** Xoá các mục cũ nhất khi vượt giới hạn. */
 export async function cacheTrim(limit: number): Promise<void> {
   const db = await openDb();
