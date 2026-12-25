@@ -24,9 +24,24 @@ export async function detectLanguage(sample: string, supported: string[]): Promi
   return code;
 }
 
+/** Nhận diện ngôn ngữ của một tài liệu pdf.js đã mở, dựa trên khoảng 2000 ký tự đầu. */
+export async function detectDocumentLanguage(doc: any, supported: string[]): Promise<string> {
+  let sample = "";
+  for (let p = 1; p <= doc.numPages && sample.length < 2000; p++) {
+    const content = await (await doc.getPage(p)).getTextContent();
+    sample += content.items.map((i: any) => i.str ?? "").join(" ") + " ";
+  }
+  return detectLanguage(sample, supported);
+}
+
 /* ---------- Khung chung: tách câu, gộp câu trùng, ghép lại ---------- */
 
-type Runner = (texts: string[], opts: TranslateOptions, progress: (done: number) => void) => Promise<string[]>;
+/** Trả về null ở vị trí câu không dịch được. */
+type Runner = (
+  texts: string[],
+  opts: TranslateOptions,
+  progress: (done: number) => void
+) => Promise<(string | null)[]>;
 
 function segmented(scope: string, src: string, tgt: string, run: Runner): Translator {
   return optimized(scope, async (items, opts) => {
@@ -42,18 +57,31 @@ function segmented(scope: string, src: string, tgt: string, run: Runner): Transl
     );
     const map = new Map(unique.map((s, i) => [s, out[i]]));
     const glue = tgt === "zh" || tgt === "ja" ? "" : " ";
+    let failed = 0;
     work.forEach((it, i) => {
+      const done = parts[i].filter((s) => map.get(s) != null).length;
+      if (done < parts[i].length) {
+        failed += parts[i].length - done;
+        // Không dịch được câu nào: để nguyên bản gốc. Dịch được một phần: dùng, nhưng không lưu đệm.
+        if (!done) return;
+        opts.onIncomplete?.(it.id);
+      }
       const text = parts[i].map((s) => map.get(s) ?? s).join(glue);
       result.set(it.id, text.replace(/\s+/g, " ").trim().normalize("NFC"));
     });
+    if (failed) opts.onWarning?.(`${failed} câu không dịch được – giữ nguyên bản gốc.`);
+    if (work.length && !result.size) throw new Error("Bộ máy dịch không dịch được câu nào. Hãy chọn cách dịch khác.");
     return result;
   });
 }
 
 /* ---------- 1. Translator API có sẵn (Chrome 138+, Edge 148+) ---------- */
 
-type BuiltinResult =
-  | { ok: true; prepared: Prepared }
+/** Dịch một câu bằng trình dịch có sẵn của trình duyệt. */
+export type TextTranslator = (text: string, signal?: AbortSignal) => Promise<string>;
+
+export type BuiltinResult =
+  | { ok: true; translate: TextTranslator; destroy: () => void }
   | { ok: false; reason: "noApi" | "pair" | "error"; detail?: string };
 
 /** Tên trình duyệt đang dùng, để thông báo lỗi cho đúng. */
@@ -67,19 +95,33 @@ export function browserName(): string {
   return "trình duyệt này";
 }
 
-async function builtin(src: string, tgt: string, signal: AbortSignal, status: Status): Promise<BuiltinResult> {
+/**
+ * "Tự động" chỉ tin Chrome và Edge: một số bản Chromium khác có khai báo Translator
+ * nhưng sập khi gọi.
+ */
+export function wantsBuiltin(engine: LocalEngine): boolean {
+  if (engine === "browser") return true;
+  if (engine !== "auto") return false;
+  const brands: { brand: string }[] = (navigator as any).userAgentData?.brands ?? [];
+  return brands.some((b) => b.brand === "Google Chrome" || b.brand === "Microsoft Edge");
+}
+
+/**
+ * Tạo trình dịch có sẵn. Translator API không tồn tại trong Web Worker, nên hàm này
+ * phải chạy trên luồng chính, ngay sau cú nhấp (để được phép tải gói ngôn ngữ).
+ */
+export async function createBuiltin(
+  src: string,
+  tgt: string,
+  signal: AbortSignal,
+  status: Status
+): Promise<BuiltinResult> {
   const api = (globalThis as any).Translator;
   if (!api) return { ok: false, reason: "noApi" };
   const pair = { sourceLanguage: src, targetLanguage: tgt };
-  let availability: string;
-  try {
-    availability = await api.availability(pair);
-  } catch (e) {
-    return { ok: false, reason: "error", detail: (e as Error).message };
-  }
-  if (availability === "unavailable") return { ok: false, reason: "pair" };
   let translator: any;
   try {
+    if ((await api.availability(pair)) === "unavailable") return { ok: false, reason: "pair" };
     translator = await api.create({
       ...pair,
       signal,
@@ -100,18 +142,32 @@ async function builtin(src: string, tgt: string, signal: AbortSignal, status: St
   }
   return {
     ok: true,
-    prepared: {
-      name: "Trình dịch có sẵn của trình duyệt",
-      translate: segmented("builtin", src, tgt, async (texts, opts, progress) => {
-        const out: string[] = [];
-        for (const [i, text] of texts.entries()) {
+    translate: (text, s) => translator.translate(text, { signal: s }),
+    destroy: () => translator.destroy?.(),
+  };
+}
+
+function withBuiltin(src: string, tgt: string, translate: TextTranslator): Prepared {
+  return {
+    name: "Trình dịch có sẵn của trình duyệt",
+    translate: segmented("builtin@2", src, tgt, async (texts, opts, progress) => {
+      const out: (string | null)[] = [];
+      let failuresInRow = 0;
+      for (const [i, text] of texts.entries()) {
+        if (opts.signal?.aborted) throw aborted();
+        try {
+          out.push(await translate(text, opts.signal));
+          failuresInRow = 0;
+        } catch (e) {
+          // Một câu lỗi thì bỏ qua; lỗi liên tiếp nghĩa là trình dịch đã hỏng.
           if (opts.signal?.aborted) throw aborted();
-          out.push(await translator.translate(text, { signal: opts.signal }));
-          progress(i + 1);
+          if (++failuresInRow >= 5) throw e;
+          out.push(null);
         }
-        return out;
-      }),
-    },
+        progress(i + 1);
+      }
+      return out;
+    }),
   };
 }
 
@@ -152,14 +208,14 @@ const dropWorker = () => {
  */
 function runHop(
   hop: Hop,
-  texts: string[],
+  texts: (string | null)[],
   signal: AbortSignal | undefined,
   progress: (n: number) => void,
   status: Status
 ) {
-  return new Promise<string[]>((resolve, reject) => {
+  return new Promise<(string | null)[]>((resolve, reject) => {
     if (signal?.aborted) return reject(aborted());
-    const out: string[] = [];
+    const out: (string | null)[] = [];
     let idx = 0;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let w: Worker | null = null;
@@ -184,13 +240,18 @@ function runHop(
     };
     const onStall = () => {
       status("Có một câu dịch quá lâu, giữ nguyên bản gốc và tiếp tục…");
-      out.push(texts[idx]);
+      out.push(null);
       idx++;
       progress(idx);
       dropWorker(); // mô hình có thể đang kẹt: khởi động lại Worker cho câu sau
       send();
     };
     const send = () => {
+      // Câu đã lỗi ở bước bắc cầu trước thì không dịch tiếp
+      while (idx < texts.length && texts[idx] === null) {
+        out.push(null);
+        progress(++idx);
+      }
       if (idx >= texts.length) {
         cleanup();
         return resolve(out);
@@ -204,13 +265,13 @@ function runHop(
           return;
         }
         if (data.type === "fatal") return fail(new Error(`Lỗi mô hình dịch: ${data.message}`));
-        out.push(data.type === "result" ? data.text : texts[idx]);
+        out.push(data.type === "result" ? data.text : null);
         idx++;
         progress(idx);
         send();
       };
       arm();
-      w.postMessage({ hop, text: texts[idx] } satisfies WorkerRequest);
+      w.postMessage({ hop, text: texts[idx]! } satisfies WorkerRequest);
     };
     signal?.addEventListener("abort", onAbort, { once: true });
     send();
@@ -220,8 +281,8 @@ function runHop(
 function onDevice(name: string, hops: Hop[], src: string, tgt: string, status: Status): Prepared {
   return {
     name,
-    translate: segmented(name, src, tgt, async (texts, opts, progress) => {
-      let current = texts;
+    translate: segmented(`${name}@2`, src, tgt, async (texts, opts, progress) => {
+      let current: (string | null)[] = texts;
       for (const [i, hop] of hops.entries())
         current = await runHop(
           hop,
@@ -236,32 +297,19 @@ function onDevice(name: string, hops: Hop[], src: string, tgt: string, status: S
 }
 
 /**
- * Chuẩn bị bộ máy dịch. Phải gọi ngay sau cú nhấp của người dùng:
- * Translator API chỉ cho tải gói ngôn ngữ khi có thao tác người dùng.
+ * Chuẩn bị bộ máy dịch. `builtin` là trình dịch của trình duyệt đã được tạo sẵn trên
+ * luồng chính (nếu có); không có thì dùng mô hình chạy trên máy.
  */
-export async function prepareLocal(
+export function prepareLocal(
   engine: LocalEngine,
   src: string,
   tgt: string,
-  signal: AbortSignal,
-  status: Status
-): Promise<Prepared> {
+  status: Status,
+  builtin?: TextTranslator
+): Prepared {
   if (src === tgt) throw new Error("Ngôn ngữ nguồn và đích đang giống nhau.");
-  // Một số bản Chromium khác có khai báo Translator nhưng sập khi gọi: "Tự động" chỉ tin Chrome và Edge.
-  const brands: { brand: string }[] = (navigator as any).userAgentData?.brands ?? [];
-  const trusted = brands.some((b) => b.brand === "Google Chrome" || b.brand === "Microsoft Edge");
-  if ((engine === "auto" && trusted) || engine === "browser") {
-    let r: BuiltinResult;
-    try {
-      r = await builtin(src, tgt, signal, status);
-    } catch (e) {
-      if (signal.aborted) throw e;
-      r = { ok: false, reason: "error", detail: (e as Error).message };
-    }
-    if (r.ok) return r.prepared;
-    // Người dùng chọn đúng trình duyệt này: báo lỗi rõ ràng. "Tự động" thì lặng lẽ chuyển sang mô hình.
-    if (engine === "browser") throw new Error(builtinErrorMessage(r, src, tgt));
-  }
+  if (builtin) return withBuiltin(src, tgt, builtin);
+  if (engine === "browser") throw new Error(builtinErrorMessage({ ok: false, reason: "noApi" }, src, tgt));
   if (engine === "opus") {
     const route = opusRoute(src, tgt);
     if (!route) throw new Error('OPUS-MT chưa hỗ trợ cặp ngôn ngữ này – hãy chọn "M2M-100" hoặc "Tự động".');

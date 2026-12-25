@@ -22,6 +22,8 @@ export interface TranslateOptions {
   signal?: AbortSignal;
   onProgress?: (done: number, total: number) => void;
   onWarning?: (msg: string) => void;
+  /** đoạn chỉ dịch được một phần: không lưu đệm để lần sau dịch lại */
+  onIncomplete?: (id: number) => void;
 }
 
 export type Translator = (items: TranslateItem[], opts: TranslateOptions) => Promise<Map<number, string>>;

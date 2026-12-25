@@ -23,5 +23,6 @@ jobs:
         run: |
           npx vite preview --port 4173 --strictPort &
           npx --yes wait-on@8 http://localhost:4173
+          ENGINE=browser node scripts/e2e.mjs
           ENGINE=auto node scripts/e2e.mjs
           ENGINE=opus node scripts/e2e.mjs

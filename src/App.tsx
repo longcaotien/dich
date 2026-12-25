@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Preview, useDocument } from "./components/Preview";
 import { executeJob, pickModel, type Engine, type JobConfig, type JobOutcome } from "./lib/execute";
-import { LANGS } from "./lib/langs";
+import { ALL_CODES, labelForCode, LANGS } from "./lib/langs";
+import {
+  builtinErrorMessage,
+  createBuiltin,
+  detectDocumentLanguage,
+  wantsBuiltin,
+  type TextTranslator,
+} from "./lib/local";
 import type { Report } from "./lib/pipeline";
 import { clearJob, emptyJob, loadJob, saveJob, type JobSnapshot, type JobStatus } from "./lib/store";
 import { listModels } from "./lib/translate";
@@ -279,7 +286,12 @@ export default function App() {
   };
 
   /** Chạy dịch trong Web Worker; worker không khởi động được thì chạy trên luồng chính. */
-  const runInWorker = (cfg: JobConfig, onProgress: (percent: number, message: string) => void) =>
+  const runInWorker = (
+    cfg: JobConfig,
+    onProgress: (percent: number, message: string) => void,
+    builtin?: TextTranslator,
+    signal?: AbortSignal
+  ) =>
     new Promise<JobOutcome>((resolve, reject) => {
       const w = new Worker(new URL("./workers/jobWorker.ts", import.meta.url), { type: "module" });
       workerRef.current = w;
@@ -321,7 +333,15 @@ export default function App() {
           ready = true;
           clearTimeout(bootTimer);
         } else if (data.type === "progress") onProgress(data.percent, data.message);
-        else if (data.type === "done")
+        else if (data.type === "translate") {
+          const { id, text } = data;
+          const reply = (r: { text?: string; error?: string }) =>
+            w.postMessage({ type: "translated", id, ...r } satisfies WorkerIn);
+          void builtin!(text, signal).then(
+            (t) => reply({ text: t }),
+            (e) => reply({ error: (e as Error).message })
+          );
+        } else if (data.type === "done")
           finish(() => resolve({ bytes: data.bytes, report: data.report, engineName: data.engineName }));
         else if (data.type === "error") finish(() => reject(new Error(data.message)));
       };
@@ -331,14 +351,18 @@ export default function App() {
       w.postMessage({ type: "start", config: { ...cfg, bytes: copy } } satisfies WorkerIn, [copy.buffer]);
     });
 
-  const runOnMainThread = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
-    const controller = new AbortController();
-    abort.current = controller;
+  const runOnMainThread = async (
+    cfg: JobConfig,
+    onProgress: (percent: number, message: string) => void,
+    controller: AbortController,
+    builtin?: TextTranslator
+  ) => {
     const outcome = await executeJob(
       cfg,
       (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h }),
       onProgress,
-      controller.signal
+      controller.signal,
+      builtin
     );
     // Đã bấm huỷ trong lúc chạy: không được coi là hoàn tất.
     if (controller.signal.aborted) {
@@ -350,15 +374,45 @@ export default function App() {
   };
 
   const runJob = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
-    if (canUseWorker()) {
-      try {
-        return await runInWorker(cfg, onProgress);
-      } catch (e) {
-        if (!(e instanceof WorkerBootError)) throw e;
-        // Worker không khởi động được → chạy trên luồng chính.
+    const controller = new AbortController();
+    abort.current = controller;
+
+    // Trình dịch của trình duyệt chỉ có trên luồng chính và phải được tạo sớm, ngay sau cú nhấp.
+    let builtin: TextTranslator | undefined;
+    let destroy: (() => void) | undefined;
+    let fallbackReason = "";
+    const engine = cfg.engine;
+    if (engine !== "api" && wantsBuiltin(engine) && "Translator" in globalThis) {
+      const src = cfg.srcCode ?? (await detectDocumentLanguage(original.doc, ALL_CODES));
+      if (src !== cfg.targetCode) {
+        const r = await createBuiltin(src, cfg.targetCode, controller.signal, (m) => onProgress(1, m));
+        if (r.ok) {
+          builtin = r.translate;
+          destroy = r.destroy;
+          cfg = { ...cfg, srcCode: src, sourceLabel: labelForCode(src), useBuiltin: true };
+        } else if (engine === "browser") throw new Error(builtinErrorMessage(r, src, cfg.targetCode));
+        else fallbackReason = r.detail ?? "không hỗ trợ cặp ngôn ngữ này";
       }
     }
-    return runOnMainThread(cfg, onProgress);
+    if (controller.signal.aborted) throw new DOMException("Đã huỷ", "AbortError");
+
+    try {
+      let outcome: JobOutcome | undefined;
+      if (canUseWorker()) {
+        try {
+          outcome = await runInWorker(cfg, onProgress, builtin, controller.signal);
+        } catch (e) {
+          if (!(e instanceof WorkerBootError)) throw e;
+          // Worker không khởi động được → chạy trên luồng chính.
+        }
+      }
+      outcome ??= await runOnMainThread(cfg, onProgress, controller, builtin);
+      if (fallbackReason)
+        outcome.report.warnings.unshift(`Không dùng được trình dịch của trình duyệt (${fallbackReason}).`);
+      return outcome;
+    } finally {
+      destroy?.();
+    }
   };
 
   const cancelJob = () => {

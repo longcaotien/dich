@@ -31,7 +31,11 @@ if (engine === "browser")
   await tab.addInitScript(() => {
     window.Translator = {
       availability: async () => "available",
-      create: async () => ({ translate: async (t) => `Bản dịch: ${t}` }),
+      // Giống Chrome thật: chỉ tạo được ngay sau thao tác của người dùng.
+      create: async () => {
+        if (!navigator.userActivation.isActive) throw new DOMException("no gesture", "NotAllowedError");
+        return { translate: async (t) => `Bản dịch: ${t}`, destroy() {} };
+      },
     };
   });
 
