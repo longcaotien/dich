@@ -1,0 +1,26 @@
+name: Translation smoke test
+
+on:
+  push:
+    branches: [main]
+    paths: ["scripts/**", "src/**", "package-lock.json", ".github/workflows/smoke.yml"]
+  workflow_dispatch:
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node scripts/smoke.mjs
+      - run: npm run build
+      - run: npm i --no-save playwright@1 && npx playwright install --with-deps chromium
+      - name: Dịch PDF thật trong trình duyệt (OPUS-MT)
+        run: |
+          npx vite preview --port 4173 --strictPort &
+          npx --yes wait-on@8 http://localhost:4173
+          ENGINE=opus node scripts/e2e.mjs
