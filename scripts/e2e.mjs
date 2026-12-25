@@ -19,6 +19,8 @@ const browser = await chromium.launch();
 const tab = await browser.newPage();
 const errors = [];
 tab.on("pageerror", (e) => errors.push(e.message));
+tab.on("console", (m) => m.type() === "error" && console.log("console:", m.text().slice(0, 300)));
+tab.on("crash", () => console.log("Trang bị sập (thiếu bộ nhớ?)"));
 
 if (process.env.FONT_DIR)
   await tab.route("https://cdn.jsdelivr.net/npm/@expo-google-fonts/**", (route) => {
@@ -42,7 +44,12 @@ await tab.locator('input[type="file"]').setInputFiles({
 });
 await tab.getByRole("button", { name: "Bắt đầu dịch" }).click();
 const link = tab.getByRole("link", { name: /Tải PDF đã dịch/ });
-await link.or(tab.getByRole("alert")).waitFor({ timeout: 600_000 });
+// In tiến độ định kỳ để khi treo còn biết đang kẹt ở bước nào
+const log = setInterval(async () => {
+  const state = await tab.locator("main .tabular-nums").first().locator("..").innerText().catch(() => "");
+  console.log(`[${engine}]`, state.replace(/\s+/g, " "), "| Translator API:", await tab.evaluate(() => "Translator" in self));
+}, 30_000);
+await link.or(tab.getByRole("alert")).waitFor({ timeout: 600_000 }).finally(() => clearInterval(log));
 if (await tab.getByRole("alert").count()) throw new Error(await tab.getByRole("alert").innerText());
 
 console.log((await tab.locator("main").innerText()).match(/Bộ máy dịch đã dùng.*|\d+\/\d+/g));
