@@ -69,16 +69,19 @@ export function optimized(scope: string, core: Translator): Translator {
     }
     if (!pending.size) return result;
 
+    const incomplete = new Set<number>();
     const got = await core(
       [...pending.values()].map((group) => group[0]),
-      opts
+      { ...opts, onIncomplete: (id) => incomplete.add(id) }
     );
     for (const [key, group] of pending) {
       const t = got.get(group[0].id);
       if (t === undefined) continue;
-      if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
-      cache.set(key, t);
-      schedulePersist(key);
+      if (!incomplete.has(group[0].id)) {
+        if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+        cache.set(key, t);
+        schedulePersist(key);
+      }
       for (const it of group) result.set(it.id, t);
     }
     return result;

@@ -3,7 +3,7 @@
  * chuyển tab/thu nhỏ) và dự phòng chạy trên luồng chính.
  */
 import { browserFetcher } from "./fonts";
-import { detectLanguage, prepareLocal, type LocalEngine } from "./local";
+import { detectDocumentLanguage, prepareLocal, type LocalEngine, type TextTranslator } from "./local";
 import { ALL_CODES, labelForCode } from "./langs";
 import { pdfjs, PDFJS_PARAMS } from "./pdfjs";
 import { translatePdf, type Report } from "./pipeline";
@@ -26,6 +26,8 @@ export interface JobConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+  /** đã tạo được trình dịch của trình duyệt trên luồng chính cho phiên này */
+  useBuiltin?: boolean;
 }
 
 export interface JobOutcome {
@@ -75,10 +77,11 @@ export async function executeJob(
   cfg: JobConfig,
   createCanvas: (w: number, h: number) => any,
   onProgress: (percent: number, message: string) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  builtin?: TextTranslator
 ): Promise<JobOutcome> {
   try {
-    return await runJob(cfg, createCanvas, onProgress, signal);
+    return await runJob(cfg, createCanvas, onProgress, signal, builtin);
   } catch (e) {
     throw friendlyError(e);
   }
@@ -88,7 +91,8 @@ async function runJob(
   cfg: JobConfig,
   createCanvas: (w: number, h: number) => any,
   onProgress: (percent: number, message: string) => void,
-  signal: AbortSignal
+  signal: AbortSignal,
+  builtin?: TextTranslator
 ): Promise<JobOutcome> {
   let lastPercent = 0;
   const progress = (percent: number, message: string) => {
@@ -109,18 +113,13 @@ async function runJob(
     if (!src) {
       const doc = await pdfjs.getDocument({ data: cfg.bytes.slice(), password: cfg.password, ...PDFJS_PARAMS }).promise;
       try {
-        let sample = "";
-        for (let p = 1; p <= doc.numPages && sample.length < 2000; p++) {
-          const content = await (await doc.getPage(p)).getTextContent();
-          sample += content.items.map((i: any) => i.str ?? "").join(" ") + " ";
-        }
-        src = await detectLanguage(sample, ALL_CODES);
+        src = await detectDocumentLanguage(doc, ALL_CODES);
       } finally {
         await doc.destroy();
       }
       sourceLang = labelForCode(src);
     }
-    const prepared = await prepareLocal(cfg.engine, src, cfg.targetCode, signal, status);
+    const prepared = prepareLocal(cfg.engine, src, cfg.targetCode, status, builtin);
     translate = prepared.translate;
     engineName = prepared.name;
   }
