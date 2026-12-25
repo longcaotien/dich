@@ -1,12 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Preview, useDocument } from "./components/Preview";
-import { pdfjs, PDFJS_PARAMS } from "./lib/pdfjs";
-import { browserFetcher } from "./lib/fonts";
-import { translatePdf, type Report } from "./lib/pipeline";
-import { createTranslator, listModels } from "./lib/translate";
-import { detectLanguage, prepareLocal, type LocalEngine } from "./lib/local";
-
-type Engine = LocalEngine | "api";
+import { executeJob, pickModel, type Engine, type JobConfig, type JobOutcome } from "./lib/execute";
+import { LANGS } from "./lib/langs";
+import type { Report } from "./lib/pipeline";
+import { clearJob, emptyJob, loadJob, saveJob, type JobSnapshot, type JobStatus } from "./lib/store";
+import { listModels } from "./lib/translate";
+import type { WorkerIn, WorkerOut } from "./workers/jobWorker";
 
 const ENGINES: { value: Engine; label: string; note: string }[] = [
   { value: "auto", label: "Tự động (không cần API)", note: "Ưu tiên trình dịch có sẵn của Chrome/Edge; nếu không có thì dùng M2M-100 (tải khoảng 630 MB lần đầu)." },
@@ -17,33 +16,6 @@ const ENGINES: { value: Engine; label: string; note: string }[] = [
 ];
 
 const DEFAULT_BASE = "https://api-a6api.asia/v1";
-
-const LANGS = [
-  { label: "Tiếng Việt", value: "Vietnamese (Tiếng Việt)", code: "vi", script: "latin" },
-  { label: "Tiếng Anh", value: "English", code: "en", script: "latin" },
-  { label: "Tiếng Trung (giản thể)", value: "Simplified Chinese", code: "zh", script: "sc" },
-  { label: "Tiếng Nhật", value: "Japanese", code: "ja", script: "jp" },
-  { label: "Tiếng Hàn", value: "Korean", code: "ko", script: "kr" },
-  { label: "Tiếng Pháp", value: "French", code: "fr", script: "latin" },
-  { label: "Tiếng Đức", value: "German", code: "de", script: "latin" },
-  { label: "Tiếng Tây Ban Nha", value: "Spanish", code: "es", script: "latin" },
-  { label: "Tiếng Bồ Đào Nha", value: "Portuguese", code: "pt", script: "latin" },
-  { label: "Tiếng Ý", value: "Italian", code: "it", script: "latin" },
-  { label: "Tiếng Nga", value: "Russian", code: "ru", script: "latin" },
-  { label: "Tiếng Indonesia", value: "Indonesian", code: "id", script: "latin" },
-  { label: "Tiếng Thái", value: "Thai", code: "th", script: "thai" },
-] as const;
-
-const PREFERRED = [/^gpt-4\.1-mini/, /^gpt-4o-mini/, /gemini.*flash/i, /^gpt-5.*mini/, /deepseek.*(chat|v\d)/i, /claude.*haiku/i, /^gpt-/];
-
-function pickModel(models: string[]) {
-  const usable = models.filter((m) => !/embed|image|tts|whisper|audio|realtime|video|moderation|rerank|dall|sora/i.test(m));
-  for (const r of PREFERRED) {
-    const m = usable.find((x) => r.test(x));
-    if (m) return m;
-  }
-  return usable[0] ?? models[0] ?? "";
-}
 
 /** "1-3, 5" → [0,1,2,4]; chuỗi rỗng → null (tất cả) */
 function parsePages(input: string, total: number): number[] | null {
@@ -87,6 +59,20 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
+/** Worker không khởi động được (trình duyệt không hỗ trợ) → chạy trên luồng chính. */
+class WorkerBootError extends Error {}
+
+/** Safari không hỗ trợ Worker lồng nhau/OffscreenCanvas trong Worker: chạy trên luồng chính cho chắc. */
+function canUseWorker(): boolean {
+  if (typeof Worker === "undefined" || typeof OffscreenCanvas === "undefined") return false;
+  const ua = navigator.userAgent;
+  const isSafari = /Safari/.test(ua) && !/(Chrome|Chromium|Edg|Firefox)/.test(ua);
+  return !isSafari;
+}
+
+const fmtTime = (t: number) =>
+  new Date(t).toLocaleString("vi-VN", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" });
+
 export default function App() {
   const [baseUrl, setBaseUrl] = useState(() => load("base", DEFAULT_BASE));
   const [remember, setRemember] = useState(() => load("remember") === "1");
@@ -113,12 +99,41 @@ export default function App() {
   const [progress, setProgress] = useState<{ percent: number; message: string } | null>(null);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
+  /** Thông tin bản lưu được khôi phục khi mở trang (null = không có). */
+  const [restored, setRestored] = useState<{ status: JobStatus; when: number } | null>(null);
+
   const abort = useRef<AbortController | null>(null);
   const picker = useRef<HTMLInputElement>(null);
+  const workerRef = useRef<Worker | null>(null);
+  const pendingReject = useRef<((e: Error) => void) | null>(null);
+  /** Bản sao mới nhất của bản lưu — mọi thay đổi đều đi qua đây rồi ghi xuống IndexedDB. */
+  const jobRef = useRef<JobSnapshot>(emptyJob());
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastSave = useRef(0);
+  const restoredOnce = useRef(false);
+  const resumedOnce = useRef(false);
+  const autoResume = useRef(false);
 
   const original = useDocument(file?.bytes ?? null, password);
   const translated = useDocument(result?.bytes ?? null, password);
   const busy = progress !== null;
+
+  const persistNow = () => {
+    lastSave.current = Date.now();
+    void saveJob(jobRef.current);
+  };
+  /** Ghi ngay nếu đã lâu, không thì hẹn 500 ms (tiến trình cập nhật liên tục). */
+  const persistSoon = () => {
+    if (Date.now() - lastSave.current > 500) return persistNow();
+    if (saveTimer.current) return;
+    saveTimer.current = setTimeout(() => {
+      saveTimer.current = null;
+      persistNow();
+    }, 500);
+  };
+  const updateJob = (patch: Partial<JobSnapshot>) => {
+    jobRef.current = { ...jobRef.current, ...patch, updatedAt: Date.now() };
+  };
 
   useEffect(() => {
     save("engine", engine);
@@ -130,6 +145,86 @@ export default function App() {
   }, [engine, baseUrl, model, target, remember, apiKey]);
 
   useEffect(() => () => void (result && URL.revokeObjectURL(result.url)), [result]);
+
+  /* ----- Khôi phục bản lưu khi mở trang ----- */
+  useEffect(() => {
+    if (restoredOnce.current) return;
+    restoredOnce.current = true;
+    void loadJob().then((snap) => {
+      if (!snap) return;
+      jobRef.current = snap;
+      const s = snap.settings;
+      if (ENGINES.some((e) => e.value === s.engine)) setEngine(s.engine as Engine);
+      setSource(s.source || "auto");
+      setTarget(s.target || "vi");
+      setPages(s.pages ?? "");
+      setGlossary(s.glossary ?? "");
+      if (s.baseUrl) setBaseUrl(s.baseUrl);
+      if (s.model) setModel(s.model);
+      if (snap.file) setFile({ name: snap.file.name, size: snap.file.size, bytes: snap.file.bytes });
+      if (snap.result) {
+        const url = URL.createObjectURL(new Blob([snap.result.bytes as BlobPart], { type: "application/pdf" }));
+        setResult({ bytes: snap.result.bytes, report: snap.result.report, url, name: snap.result.name });
+      }
+      if (snap.status === "running" && snap.progress) setProgress(snap.progress);
+      if (snap.status === "error" && snap.error) setError(snap.error);
+      setRestored({ status: snap.status, when: snap.updatedAt });
+      // Phiên đang dở: tự chạy tiếp ngay khi tệp sẵn sàng (không cần bấm lại).
+      if (snap.status === "running" && snap.file) autoResume.current = true;
+    });
+  }, []);
+
+  /* ----- Tự chạy tiếp phiên đang dở ----- */
+  useEffect(() => {
+    if (autoResume.current && !resumedOnce.current && original.doc && !busy) {
+      resumedOnce.current = true;
+      void start();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [original.doc, busy]);
+
+  /* ----- Giữ màn hình sáng trong lúc dịch ----- */
+  useEffect(() => {
+    if (!busy) return;
+    let lock: { release?: () => Promise<void> } | null = null;
+    const acquire = async () => {
+      try {
+        lock = await (navigator as any).wakeLock?.request("screen");
+      } catch {
+        /* trình duyệt không hỗ trợ hoặc bị từ chối */
+      }
+    };
+    void acquire();
+    const onVis = () => {
+      if (document.visibilityState === "visible") void acquire();
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      document.removeEventListener("visibilitychange", onVis);
+      void lock?.release?.().catch(() => {});
+    };
+  }, [busy]);
+
+  /* ----- Ghi bản lưu ngay khi ẩn/đóng trang ----- */
+  useEffect(() => {
+    const flush = () => {
+      if (saveTimer.current) {
+        clearTimeout(saveTimer.current);
+        saveTimer.current = null;
+      }
+      persistNow();
+    };
+    const onVis = () => {
+      if (document.visibilityState === "hidden") flush();
+    };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("pagehide", flush);
+      document.removeEventListener("visibilitychange", onVis);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const lang = useMemo(() => LANGS.find((l) => l.code === target) ?? LANGS[0], [target]);
 
@@ -159,6 +254,7 @@ export default function App() {
     if (!f || busy) return;
     setError("");
     setResult(null);
+    setRestored(null);
     if (f.type !== "application/pdf" && !/\.pdf$/i.test(f.name)) {
       setError("Vui lòng chọn tệp PDF.");
       return;
@@ -167,67 +263,195 @@ export default function App() {
       setError("Tệp quá lớn (tối đa 80 MB).");
       return;
     }
-    setFile({ name: f.name, size: f.size, bytes: new Uint8Array(await f.arrayBuffer()) });
+    const bytes = new Uint8Array(await f.arrayBuffer());
+    setFile({ name: f.name, size: f.size, bytes });
+    updateJob({
+      status: "idle",
+      file: { name: f.name, size: f.size, bytes },
+      settings: { engine, source, target, pages, glossary, baseUrl, model },
+      progress: null,
+      result: null,
+      error: "",
+      startedAt: null,
+      finishedAt: null,
+    });
+    persistNow();
+  };
+
+  /** Chạy dịch trong Web Worker; worker không khởi động được thì chạy trên luồng chính. */
+  const runInWorker = (cfg: JobConfig, onProgress: (percent: number, message: string) => void) =>
+    new Promise<JobOutcome>((resolve, reject) => {
+      const w = new Worker(new URL("./workers/jobWorker.ts", import.meta.url), { type: "module" });
+      workerRef.current = w;
+      let ready = false;
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const cleanup = () => {
+        if (timer) clearTimeout(timer);
+        w.onmessage = w.onerror = null;
+        pendingReject.current = null;
+      };
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        w.terminate();
+        workerRef.current = null;
+        fn();
+      };
+      // Không nhận được tín hiệu nào trong 180 giây → coi như treo.
+      const armWatchdog = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(
+          () =>
+            finish(() =>
+              ready
+                ? reject(new Error("Worker dịch không phản hồi. Hãy thử lại."))
+                : reject(new WorkerBootError())
+            ),
+          180_000
+        );
+      };
+      armWatchdog();
+      const bootTimer = setTimeout(() => finish(() => reject(new WorkerBootError())), 10_000);
+      pendingReject.current = (e) => finish(() => reject(e));
+      w.onmessage = ({ data }: MessageEvent<WorkerOut>) => {
+        armWatchdog();
+        if (data.type === "ready") {
+          ready = true;
+          clearTimeout(bootTimer);
+        } else if (data.type === "progress") onProgress(data.percent, data.message);
+        else if (data.type === "done")
+          finish(() => resolve({ bytes: data.bytes, report: data.report, engineName: data.engineName }));
+        else if (data.type === "error") finish(() => reject(new Error(data.message)));
+      };
+      w.onerror = () =>
+        finish(() => (ready ? reject(new Error("Worker dịch gặp lỗi.")) : reject(new WorkerBootError())));
+      const copy = cfg.bytes.slice();
+      w.postMessage({ type: "start", config: { ...cfg, bytes: copy } } satisfies WorkerIn, [copy.buffer]);
+    });
+
+  const runOnMainThread = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
+    const controller = new AbortController();
+    abort.current = controller;
+    return executeJob(
+      cfg,
+      (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h }),
+      onProgress,
+      controller.signal
+    );
+  };
+
+  const runJob = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
+    if (canUseWorker()) {
+      try {
+        return await runInWorker(cfg, onProgress);
+      } catch (e) {
+        if (!(e instanceof WorkerBootError)) throw e;
+        // Worker không khởi động được → chạy trên luồng chính.
+      }
+    }
+    return runOnMainThread(cfg, onProgress);
+  };
+
+  const cancelJob = () => {
+    workerRef.current?.postMessage({ type: "cancel" } satisfies WorkerIn);
+    workerRef.current?.terminate();
+    workerRef.current = null;
+    abort.current?.abort();
+    const e = new Error("Đã huỷ");
+    e.name = "AbortError";
+    pendingReject.current?.(e);
+    pendingReject.current = null;
+  };
+
+  const discard = () => {
+    if (busy) return;
+    void clearJob();
+    jobRef.current = emptyJob();
+    setFile(null);
+    setResult(null);
+    setProgress(null);
+    setError("");
+    setRestored(null);
+    autoResume.current = false;
   };
 
   const start = async () => {
-    if (!file || !original.doc) return;
+    if (!file || !original.doc || busy) return;
     setError("");
     setResult(null);
-    const controller = new AbortController();
-    abort.current = controller;
+    setRestored(null);
+    if ("Notification" in window && Notification.permission === "default") void Notification.requestPermission();
+    let cfg: JobConfig;
+    try {
+      cfg = {
+        bytes: file.bytes,
+        password: password || undefined,
+        engine,
+        srcCode: LANGS.find((l) => l.value === source)?.code,
+        sourceLabel: source === "auto" ? "the source language (auto-detect)" : source,
+        targetCode: lang.code,
+        targetLabel: lang.value,
+        script: lang.script,
+        pages: parsePages(pages, original.doc.numPages),
+        glossary,
+        baseUrl,
+        apiKey,
+        model,
+      };
+    } catch (e) {
+      const message = (e as Error).message;
+      setError(message);
+      updateJob({ status: "error", error: message, finishedAt: Date.now() });
+      persistNow();
+      return;
+    }
+    updateJob({
+      status: "running",
+      file: { name: file.name, size: file.size, bytes: file.bytes },
+      settings: { engine, source, target, pages, glossary, baseUrl, model },
+      progress: { percent: 0, message: "Đang chuẩn bị…" },
+      result: null,
+      error: "",
+      startedAt: Date.now(),
+      finishedAt: null,
+    });
+    persistNow();
     setProgress({ percent: 0, message: "Đang chuẩn bị…" });
     try {
-      let translate;
-      let engineName = "";
-      let sourceLang = source === "auto" ? "the source language (auto-detect)" : source;
-      if (engine === "api") {
-        if (!apiKey.trim()) throw new Error("Vui lòng nhập API key.");
-        const chosen = model.trim() || (await connect());
-        if (!chosen) throw new Error("Vui lòng chọn model.");
-        translate = createTranslator({ baseUrl, apiKey, model: chosen });
-      } else {
-        let src: string | undefined = LANGS.find((l) => l.value === source)?.code;
-        if (!src) {
-          let sample = "";
-          for (let p = 1; p <= original.doc.numPages && sample.length < 2000; p++) {
-            const content = await (await original.doc.getPage(p)).getTextContent();
-            sample += content.items.map((i: any) => i.str ?? "").join(" ") + " ";
-          }
-          src = await detectLanguage(sample, LANGS.map((l) => l.code));
-          sourceLang = LANGS.find((l) => l.code === src)!.value;
-        }
-        const prepared = await prepareLocal(engine, src, lang.code, controller.signal, (message) => {
-          setProgress((p) => p && { ...p, message });
-        });
-        translate = prepared.translate;
-        engineName = prepared.name;
-      }
-      const { bytes, report } = await translatePdf({
-        bytes: file.bytes,
-        pages: parsePages(pages, original.doc.numPages),
-        password: password || undefined,
-        script: lang.script,
-        translate,
-        options: {
-          sourceLang,
-          targetLang: lang.value,
-          glossary,
-          signal: controller.signal,
-        },
-        pdfjs,
-        pdfjsParams: PDFJS_PARAMS,
-        createCanvas: (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h }),
-        fetchFont: browserFetcher,
-        onProgress: (percent, message) => {
-          setProgress({ percent, message });
-        },
+      const outcome = await runJob(cfg, (percent, message) => {
+        setProgress({ percent, message });
+        updateJob({ progress: { percent, message } });
+        persistSoon();
       });
-      if (engineName) report.warnings.unshift(`Bộ máy dịch đã dùng: ${engineName}.`);
-      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: "application/pdf" }));
-      setResult({ bytes, report, url, name: `${file.name.replace(/\.pdf$/i, "")}_${lang.code}.pdf` });
+      if (outcome.engineName) outcome.report.warnings.unshift(`Bộ máy dịch đã dùng: ${outcome.engineName}.`);
+      const url = URL.createObjectURL(new Blob([outcome.bytes as BlobPart], { type: "application/pdf" }));
+      const name = `${file.name.replace(/\.pdf$/i, "")}_${lang.code}.pdf`;
+      setResult({ bytes: outcome.bytes, report: outcome.report, url, name });
+      updateJob({
+        status: "done",
+        progress: { percent: 100, message: "Hoàn tất" },
+        result: { bytes: outcome.bytes, report: outcome.report, name },
+        finishedAt: Date.now(),
+      });
+      persistNow();
+      if (document.hidden && "Notification" in window && Notification.permission === "granted") {
+        try {
+          new Notification("PDF Lingua — dịch xong", { body: `Đã dịch xong ${name}. Mở lại trang để tải xuống.` });
+        } catch {
+          /* trình duyệt không cho thông báo */
+        }
+      }
     } catch (e) {
-      if ((e as Error).name !== "AbortError") setError((e as Error).message || "Đã xảy ra lỗi.");
+      if ((e as Error).name === "AbortError") {
+        updateJob({ status: "cancelled", finishedAt: Date.now() });
+      } else {
+        const message = (e as Error).message || "Đã xảy ra lỗi.";
+        setError(message);
+        updateJob({ status: "error", error: message, finishedAt: Date.now() });
+      }
+      persistNow();
     } finally {
       setProgress(null);
       abort.current = null;
@@ -258,6 +482,83 @@ export default function App() {
       </header>
 
       <main className="relative mx-auto -mt-16 grid max-w-7xl gap-6 px-4 pb-16 sm:px-6 lg:grid-cols-[360px_1fr]">
+        {restored && (
+          <div
+            className={`rounded-2xl border p-4 shadow-sm lg:col-span-2 ${
+              restored.status === "done"
+                ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+                : restored.status === "error"
+                  ? "border-rose-200 bg-rose-50 text-rose-900"
+                  : restored.status === "running"
+                    ? "border-indigo-200 bg-indigo-50 text-indigo-900"
+                    : "border-slate-200 bg-white text-slate-700"
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm">
+                {restored.status === "running" && (
+                  <>
+                    ⏳ <strong>Đã khôi phục phiên dịch đang dở</strong> (lưu lúc {fmtTime(restored.when)}) — đang tự chạy tiếp,
+                    không cần làm gì thêm.
+                  </>
+                )}
+                {restored.status === "done" && (
+                  <>
+                    ✅ <strong>Đã khôi phục bản dịch hoàn thành</strong> lúc {fmtTime(restored.when)} — cuộn xuống để xem và
+                    tải xuống.
+                  </>
+                )}
+                {restored.status === "error" && (
+                  <>
+                    ⚠️ <strong>Lần dịch trước chưa hoàn thành</strong> (lưu lúc {fmtTime(restored.when)}). Tệp và cài đặt đã
+                    được giữ lại — bấm “Chạy lại” để tiếp tục.
+                  </>
+                )}
+                {restored.status === "cancelled" && (
+                  <>
+                    Phiên dịch trước đã bị huỷ (lưu lúc {fmtTime(restored.when)}). Tệp và cài đặt vẫn còn — bấm “Chạy lại”
+                    khi sẵn sàng.
+                  </>
+                )}
+                {restored.status === "idle" && (
+                  <>
+                    📄 <strong>Đã khôi phục tệp đã chọn</strong> (lưu lúc {fmtTime(restored.when)}).
+                  </>
+                )}
+              </p>
+              <div className="flex gap-2">
+                {(restored.status === "error" || restored.status === "cancelled") && (
+                  <button
+                    type="button"
+                    onClick={start}
+                    disabled={!original.doc || busy}
+                    className="rounded-xl bg-slate-900 px-3 py-1.5 text-sm font-semibold text-white hover:bg-slate-700 disabled:opacity-40"
+                  >
+                    Chạy lại
+                  </button>
+                )}
+                {restored.status === "done" && result && (
+                  <a
+                    href={result.url}
+                    download={result.name}
+                    className="rounded-xl bg-emerald-600 px-3 py-1.5 text-sm font-semibold text-white hover:bg-emerald-500"
+                  >
+                    ⬇ Tải xuống
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={discard}
+                  disabled={busy}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-1.5 text-sm font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-40"
+                >
+                  Bỏ bản lưu
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
         <aside className="space-y-6">
           <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-lg shadow-slate-200/60">
             <h2 className="font-semibold">1. Bộ máy dịch</h2>
@@ -436,7 +737,11 @@ export default function App() {
                     style={{ width: `${progress.percent}%` }}
                   />
                 </div>
-                <button type="button" className="mt-3 text-sm font-semibold text-rose-600" onClick={() => abort.current?.abort()}>
+                <p className="mt-2 text-xs text-slate-500">
+                  💡 Có thể chuyển tab, thu nhỏ hoặc khoá màn hình — dịch vẫn chạy nền. Nếu đóng hẳn tab, mở lại trang sẽ tự
+                  chạy tiếp (đoạn đã dịch sẽ được dùng lại từ bộ nhớ đệm).
+                </p>
+                <button type="button" className="mt-3 text-sm font-semibold text-rose-600" onClick={cancelJob}>
                   Huỷ dịch
                 </button>
               </div>
@@ -509,7 +814,8 @@ export default function App() {
           <p className="text-center text-xs text-slate-400">
             PDF được xử lý ngay trong trình duyệt.{" "}
             {engine === "api" ? "Chỉ phần văn bản được gửi tới API để dịch." : "Nội dung tài liệu không được gửi đi đâu."} Tệp quét
-            dạng ảnh cần OCR trước.
+            dạng ảnh cần OCR trước. Tiến trình và kết quả được lưu tự động trên máy này — đóng tab rồi mở lại, web sẽ tự chạy
+            tiếp.
           </p>
         </div>
       </main>

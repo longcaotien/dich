@@ -11,6 +11,7 @@ export default defineConfig({
   base: "./", // chạy được ở đường dẫn con của GitHub Pages
   plugins: [react(), tailwindcss()],
   worker: { format: "es" },
+  server: { allowedHosts: true },
   build: { chunkSizeWarningLimit: 2000 },
   resolve: {
     alias: {
