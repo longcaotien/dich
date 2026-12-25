@@ -110,26 +110,37 @@ export function wantsBuiltin(engine: LocalEngine): boolean {
  * Tạo trình dịch có sẵn. Translator API không tồn tại trong Web Worker, nên hàm này
  * phải chạy trên luồng chính, ngay sau cú nhấp (để được phép tải gói ngôn ngữ).
  */
+export function hasBuiltinApi(): boolean {
+  const g = globalThis as any;
+  return "Translator" in g || typeof g.translation?.createTranslator === "function";
+}
+
 export async function createBuiltin(
   src: string,
   tgt: string,
   signal: AbortSignal,
   status: Status
 ): Promise<BuiltinResult> {
-  const api = (globalThis as any).Translator;
-  if (!api) return { ok: false, reason: "noApi" };
+  const g = globalThis as any;
+  // API hiện tại (Translator) hoặc bản cũ (translation.createTranslator, Chrome/Edge trước 138).
+  const modern = g.Translator;
+  const legacy = g.translation;
+  if (!modern && typeof legacy?.createTranslator !== "function") return { ok: false, reason: "noApi" };
   const pair = { sourceLanguage: src, targetLanguage: tgt };
   let translator: any;
   try {
-    if ((await api.availability(pair)) === "unavailable") return { ok: false, reason: "pair" };
-    translator = await api.create({
-      ...pair,
-      signal,
-      monitor: (m: EventTarget) =>
-        m.addEventListener("downloadprogress", (e: any) =>
-          status(`Đang tải gói ngôn ngữ… ${Math.round(e.loaded * 100)}%`)
-        ),
-    });
+    const availability = modern ? await modern.availability(pair) : await legacy.canTranslate(pair);
+    if (availability === "unavailable" || availability === "no") return { ok: false, reason: "pair" };
+    translator = modern
+      ? await modern.create({
+          ...pair,
+          signal,
+          monitor: (m: EventTarget) =>
+            m.addEventListener("downloadprogress", (e: any) =>
+              status(`Đang tải gói ngôn ngữ… ${Math.round(e.loaded * 100)}%`)
+            ),
+        })
+      : await legacy.createTranslator(pair);
   } catch (e) {
     if (signal.aborted) throw aborted();
     const err = e as Error;
