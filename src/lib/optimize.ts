@@ -1,5 +1,5 @@
 /** Lớp tối ưu dùng chung cho mọi bộ máy dịch: bỏ qua, gộp trùng, nhớ đệm, tách câu. */
-import { cacheLoad, cacheStore, cacheTrim } from "./store";
+import { cacheLoad, cacheStoreMany, cacheTrim } from "./store";
 import type { TranslateItem, Translator } from "./translate";
 
 const cache = new Map<string, string>();
@@ -30,13 +30,15 @@ function schedulePersist(key: string) {
   if (saveTimer) return;
   saveTimer = setTimeout(() => {
     saveTimer = null;
-    const keys = [...dirty];
-    dirty.clear();
-    for (const k of keys) {
+    const entries: [string, string][] = [];
+    for (const k of dirty) {
       const v = cache.get(k);
-      if (v !== undefined) void cacheStore(k, v);
+      if (v !== undefined) entries.push([k, v]);
     }
-    if (cache.size > CACHE_LIMIT) void cacheTrim(CACHE_LIMIT);
+    dirty.clear();
+    void cacheStoreMany(entries).then(() => {
+      if (cache.size > CACHE_LIMIT) return cacheTrim(CACHE_LIMIT);
+    });
   }, 800);
 }
 

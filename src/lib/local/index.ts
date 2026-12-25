@@ -52,29 +52,86 @@ function segmented(scope: string, src: string, tgt: string, run: Runner): Transl
 
 /* ---------- 1. Translator API có sẵn (Chrome 138+, Edge 148+) ---------- */
 
-async function builtin(src: string, tgt: string, signal: AbortSignal, status: Status): Promise<Prepared | null> {
+type BuiltinResult =
+  | { ok: true; prepared: Prepared }
+  | { ok: false; reason: "noApi" | "pair" | "error"; detail?: string };
+
+/** Tên trình duyệt đang dùng, để thông báo lỗi cho đúng. */
+export function browserName(): string {
+  const ua = navigator.userAgent;
+  if (/Edg\//.test(ua)) return "Edge";
+  if (/OPR\//.test(ua)) return "Opera";
+  if (/Firefox\//.test(ua)) return "Firefox";
+  if (/Chrome\//.test(ua)) return "Chrome";
+  if (/Safari\//.test(ua)) return "Safari";
+  return "trình duyệt này";
+}
+
+async function builtin(src: string, tgt: string, signal: AbortSignal, status: Status): Promise<BuiltinResult> {
   const api = (globalThis as any).Translator;
-  if (!api) return null;
+  if (!api) return { ok: false, reason: "noApi" };
   const pair = { sourceLanguage: src, targetLanguage: tgt };
-  if ((await api.availability(pair)) === "unavailable") return null;
-  const translator = await api.create({
-    ...pair,
-    signal,
-    monitor: (m: EventTarget) =>
-      m.addEventListener("downloadprogress", (e: any) => status(`Đang tải gói ngôn ngữ… ${Math.round(e.loaded * 100)}%`)),
-  });
+  let availability: string;
+  try {
+    availability = await api.availability(pair);
+  } catch (e) {
+    return { ok: false, reason: "error", detail: (e as Error).message };
+  }
+  if (availability === "unavailable") return { ok: false, reason: "pair" };
+  let translator: any;
+  try {
+    translator = await api.create({
+      ...pair,
+      signal,
+      monitor: (m: EventTarget) =>
+        m.addEventListener("downloadprogress", (e: any) =>
+          status(`Đang tải gói ngôn ngữ… ${Math.round(e.loaded * 100)}%`)
+        ),
+    });
+  } catch (e) {
+    if (signal.aborted) throw aborted();
+    const err = e as Error;
+    // Trình duyệt chỉ cho tải gói ngôn ngữ sau một thao tác của người dùng.
+    const detail =
+      err.name === "NotAllowedError"
+        ? "trình duyệt cần tải gói ngôn ngữ, hãy bấm Dịch lại để cho phép tải"
+        : err.message || "không tạo được trình dịch";
+    return { ok: false, reason: "error", detail };
+  }
   return {
-    name: "Trình dịch có sẵn của trình duyệt",
-    translate: segmented("builtin", src, tgt, async (texts, opts, progress) => {
-      const out: string[] = [];
-      for (const [i, text] of texts.entries()) {
-        if (opts.signal?.aborted) throw aborted();
-        out.push(await translator.translate(text, { signal: opts.signal }));
-        progress(i + 1);
-      }
-      return out;
-    }),
+    ok: true,
+    prepared: {
+      name: "Trình dịch có sẵn của trình duyệt",
+      translate: segmented("builtin", src, tgt, async (texts, opts, progress) => {
+        const out: string[] = [];
+        for (const [i, text] of texts.entries()) {
+          if (opts.signal?.aborted) throw aborted();
+          out.push(await translator.translate(text, { signal: opts.signal }));
+          progress(i + 1);
+        }
+        return out;
+      }),
+    },
   };
+}
+
+/** Thông báo lỗi khi chọn "Trình dịch Chrome/Edge" nhưng không dùng được. */
+export function builtinErrorMessage(r: Extract<BuiltinResult, { ok: false }>, src: string, tgt: string): string {
+  const name = browserName();
+  if (r.reason === "noApi")
+    return (
+      `Trình duyệt ${name} không có trình dịch tích hợp (Translator API), nên không dùng được tuỳ chọn này. ` +
+      `Hãy mở trang bằng Chrome 138+ hoặc Edge 148+ trên máy tính, hoặc chọn "Tự động", "M2M-100" hoặc "OPUS-MT" để dịch.`
+    );
+  if (r.reason === "pair")
+    return (
+      `Trình dịch của ${name} không hỗ trợ cặp ${src} → ${tgt}. ` +
+      `Hãy chọn "M2M-100" hoặc "OPUS-MT" để dịch cặp ngôn ngữ này.`
+    );
+  return (
+    `Không dùng được trình dịch của ${name} (${r.detail ?? "lỗi không rõ"}). ` +
+    `Hãy chọn "M2M-100" hoặc "OPUS-MT", hoặc thử lại bằng Chrome 138+ / Edge 148+.`
+  );
 }
 
 /* ---------- 2. Transformers.js (OPUS-MT / M2M-100) ---------- */
@@ -157,14 +214,16 @@ export async function prepareLocal(
   const brands: { brand: string }[] = (navigator as any).userAgentData?.brands ?? [];
   const trusted = brands.some((b) => b.brand === "Google Chrome" || b.brand === "Microsoft Edge");
   if ((engine === "auto" && trusted) || engine === "browser") {
+    let r: BuiltinResult;
     try {
-      const ready = await builtin(src, tgt, signal, status);
-      if (ready) return ready;
-      if (engine === "browser")
-        throw new Error("Trình duyệt này không có sẵn trình dịch cho cặp ngôn ngữ đã chọn (cần Chrome 138+ hoặc Edge 148+).");
+      r = await builtin(src, tgt, signal, status);
     } catch (e) {
-      if (engine === "browser" || signal.aborted) throw e;
+      if (signal.aborted) throw e;
+      r = { ok: false, reason: "error", detail: (e as Error).message };
     }
+    if (r.ok) return r.prepared;
+    // Người dùng chọn đúng trình duyệt này: báo lỗi rõ ràng. "Tự động" thì lặng lẽ chuyển sang mô hình.
+    if (engine === "browser") throw new Error(builtinErrorMessage(r, src, tgt));
   }
   if (engine === "opus") {
     const route = opusRoute(src, tgt);

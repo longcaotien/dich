@@ -52,7 +52,39 @@ export async function resolveApiModel(baseUrl: string, apiKey: string, model: st
   return chosen;
 }
 
+/** Đổi lỗi kỹ thuật (pdf.js, pdf-lib, mạng) thành thông báo tiếng Việt cho người dùng. */
+export function friendlyError(e: unknown): Error {
+  const err = e as Error;
+  if (!err || err.name === "AbortError") return err;
+  const name = err.name ?? "";
+  const msg = err.message ?? "";
+  if (name === "PasswordException" || /encrypted|password/i.test(msg)) {
+    return new Error(
+      /incorrect/i.test(msg) ? "Mật khẩu PDF không đúng." : "Tệp được bảo vệ – hãy nhập mật khẩu PDF."
+    );
+  }
+  if (name === "InvalidPDFException" || /invalid pdf|bad xref|unexpected end of|not a pdf/i.test(msg))
+    return new Error("Tệp PDF không hợp lệ hoặc bị hỏng.");
+  if (name === "MissingPDFException") return new Error("Không đọc được dữ liệu PDF.");
+  if (/failed to fetch|networkerror|load failed/i.test(msg))
+    return new Error("Không kết nối được mạng hoặc máy chủ. Kiểm tra kết nối rồi thử lại.");
+  return err;
+}
+
 export async function executeJob(
+  cfg: JobConfig,
+  createCanvas: (w: number, h: number) => any,
+  onProgress: (percent: number, message: string) => void,
+  signal: AbortSignal
+): Promise<JobOutcome> {
+  try {
+    return await runJob(cfg, createCanvas, onProgress, signal);
+  } catch (e) {
+    throw friendlyError(e);
+  }
+}
+
+async function runJob(
   cfg: JobConfig,
   createCanvas: (w: number, h: number) => any,
   onProgress: (percent: number, message: string) => void,
