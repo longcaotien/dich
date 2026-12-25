@@ -19,8 +19,9 @@ jobs:
       - run: node scripts/smoke.mjs
       - run: npm run build
       - run: npm i --no-save playwright@1 && npx playwright install --with-deps chromium
-      - name: Dịch PDF thật trong trình duyệt (OPUS-MT)
+      - name: Dịch PDF thật trong trình duyệt (Tự động → M2M-100, và OPUS-MT)
         run: |
           npx vite preview --port 4173 --strictPort &
           npx --yes wait-on@8 http://localhost:4173
+          ENGINE=auto node scripts/e2e.mjs
           ENGINE=opus node scripts/e2e.mjs

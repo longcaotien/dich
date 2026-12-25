@@ -34,8 +34,8 @@ function segmented(scope: string, src: string, tgt: string, run: Runner): Transl
     // Các bộ máy này không rút gọn được theo "max": để pipeline tự thu nhỏ chữ.
     const work = items.filter((it) => it.max === undefined);
     const parts = work.map((it) => splitSentences(it.text, src));
-    // Câu trùng chỉ dịch một lần; xếp theo độ dài để mỗi lô ít phải đệm (nhanh hơn)
-    const unique = [...new Set(parts.flat())].sort((a, b) => a.length - b.length);
+    // Câu trùng chỉ dịch một lần
+    const unique = [...new Set(parts.flat())];
     if (!unique.length) return result;
     const out = await run(unique, opts, (done) =>
       opts.onProgress?.(Math.round((done / unique.length) * work.length), work.length)
@@ -163,8 +163,10 @@ export async function prepareLocal(
       if (engine === "browser" || signal.aborted) throw e;
     }
   }
-  const route = engine === "m2m" ? null : opusRoute(src, tgt);
-  if (route) return onDevice("OPUS-MT", route, src, tgt, status);
-  if (engine === "opus") throw new Error('OPUS-MT chưa hỗ trợ cặp ngôn ngữ này – hãy chọn "M2M-100" hoặc "Tự động".');
+  if (engine === "opus") {
+    const route = opusRoute(src, tgt);
+    if (!route) throw new Error('OPUS-MT chưa hỗ trợ cặp ngôn ngữ này – hãy chọn "M2M-100" hoặc "Tự động".');
+    return onDevice("OPUS-MT", route, src, tgt, status);
+  }
   return onDevice("M2M-100", m2mRoute(src, tgt), src, tgt, status);
 }

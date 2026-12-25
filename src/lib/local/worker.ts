@@ -32,19 +32,16 @@ function load(model: string) {
   return p;
 }
 
-const BATCH = 8;
-
 self.onmessage = async ({ data: { hop, texts } }: MessageEvent<WorkerRequest>) => {
   try {
     const translator = await load(hop.model);
-    for (let start = 0; start < texts.length; start += BATCH) {
-      const batch = texts.slice(start, start + BATCH).map((t) => (hop.prefix ?? "") + t);
-      const out = await translator(batch, {
+    // Dịch từng câu: với bản q8, ghép nhiều câu dài ngắn khác nhau vào một lô làm chèn thêm chữ rác.
+    for (const [start, text] of texts.entries()) {
+      const out = await translator((hop.prefix ?? "") + text, {
         ...(hop.src ? { src_lang: hop.src, tgt_lang: hop.tgt } : {}),
-        max_new_tokens: 512,
-        no_repeat_ngram_size: 4, // chặn mô hình nhỏ lặp vô hạn
+        max_new_tokens: Math.min(512, 32 + text.length), // chặn mô hình lặp vô hạn
       });
-      post({ type: "batch", start, texts: (out as { translation_text: string }[]).map((o) => o.translation_text) });
+      post({ type: "batch", start, texts: [(out as { translation_text: string }[])[0].translation_text] });
     }
     post({ type: "done" });
   } catch (e) {

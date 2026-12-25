@@ -9,9 +9,9 @@ import { detectLanguage, prepareLocal, type LocalEngine } from "./lib/local";
 type Engine = LocalEngine | "api";
 
 const ENGINES: { value: Engine; label: string; note: string }[] = [
-  { value: "auto", label: "Tự động (không cần API)", note: "Ưu tiên trình dịch có sẵn của Chrome/Edge, nếu không có thì tải mô hình về máy." },
+  { value: "auto", label: "Tự động (không cần API)", note: "Ưu tiên trình dịch có sẵn của Chrome/Edge; nếu không có thì dùng M2M-100 (tải khoảng 630 MB lần đầu)." },
   { value: "browser", label: "Trình dịch Chrome/Edge", note: "Nhanh nhất. Cần Chrome 138+ hoặc Edge 148+ trên máy tính." },
-  { value: "opus", label: "OPUS-MT (Transformers.js)", note: "Tải khoảng 100 MB cho mỗi chiều, một lần. Chưa dịch sang tiếng Nhật, Hàn, Thái." },
+  { value: "opus", label: "OPUS-MT (Transformers.js)", note: "Nhẹ (khoảng 100 MB mỗi chiều) và nhanh, nhưng kém chính xác hơn, nhất là tiêu đề ngắn. Chưa dịch sang Nhật, Hàn, Thái, Bồ Đào Nha." },
   { value: "m2m", label: "M2M-100 (Transformers.js)", note: "Đủ mọi ngôn ngữ trong danh sách. Tải khoảng 630 MB một lần, chạy chậm hơn." },
   { value: "api", label: "API (tương thích OpenAI)", note: "Cần API key. Hỗ trợ thuật ngữ riêng và rút gọn đoạn dài." },
 ];

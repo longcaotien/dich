@@ -17,8 +17,7 @@ const TO_EN: Record<string, Hop> = {
 const FROM_EN: Record<string, Hop> = {
   ...Object.fromEntries(["fr", "de", "es", "it", "ru", "id"].map((l) => [l, opus(`en-${l}`)])),
   vi: opus("en-vi", ">>vie<< "),
-  zh: opus("en-zh", ">>cmn_Hans<< "),
-  pt: opus("en-ROMANCE", ">>pt<< "),
+  zh: opus("en-zh"),
 };
 
 /** Các bước OPUS-MT (bắc cầu qua tiếng Anh nếu cần); null nếu không hỗ trợ. */
