@@ -5,6 +5,7 @@ import { ALL_CODES, labelForCode, LANGS } from "./lib/langs";
 import {
   builtinErrorMessage,
   createBuiltin,
+  hasBuiltinApi,
   detectDocumentLanguage,
   wantsBuiltin,
   type TextTranslator,
@@ -382,7 +383,7 @@ export default function App() {
     let destroy: (() => void) | undefined;
     let fallbackReason = "";
     const engine = cfg.engine;
-    if (engine !== "api" && wantsBuiltin(engine) && "Translator" in globalThis) {
+    if (engine !== "api" && wantsBuiltin(engine) && hasBuiltinApi()) {
       const src = cfg.srcCode ?? (await detectDocumentLanguage(original.doc, ALL_CODES));
       if (src !== cfg.targetCode) {
         const r = await createBuiltin(src, cfg.targetCode, controller.signal, (m) => onProgress(1, m));
@@ -636,16 +637,18 @@ export default function App() {
             {engine === "api" && (
               <>
             <Field label="Địa chỉ API">
-              <input className={inputCls} value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} />
+              <input className={inputCls} value={baseUrl} autoComplete="off" name="api-base-url" onChange={(e) => setBaseUrl(e.target.value)} />
             </Field>
             <Field label="API key">
               <div className="relative">
                 <input
                   className={`${inputCls} pr-14`}
                   type={showKey ? "text" : "password"}
+                  autoComplete="new-password"
+                  name="llm-api-token"
+                  readOnly onFocus={(e) => (e.currentTarget.readOnly = false)}
                   value={apiKey}
                   placeholder="sk-…"
-                  autoComplete="off"
                   onChange={(e) => setApiKey(e.target.value)}
                 />
                 <button
@@ -715,15 +718,25 @@ export default function App() {
                 </select>
               </Field>
               <Field label="Trang cần dịch">
-                <input className={inputCls} value={pages} placeholder="Tất cả (vd 1-3,5)" onChange={(e) => setPages(e.target.value)} />
+                <input
+                  className={inputCls}
+                  value={pages}
+                  placeholder="Tất cả (vd 1-3,5)"
+                  autoComplete="off"
+                  name="page-range"
+                  readOnly onFocus={(e) => (e.currentTarget.readOnly = false)}
+                  onChange={(e) => setPages(e.target.value)}
+                />
               </Field>
               <Field label="Mật khẩu PDF">
                 <input
                   className={inputCls}
                   type="password"
+                  autoComplete="new-password"
+                  name="pdf-open-secret"
+                  readOnly onFocus={(e) => (e.currentTarget.readOnly = false)}
                   value={password}
                   placeholder="Nếu có"
-                  autoComplete="off"
                   onChange={(e) => setPassword(e.target.value)}
                 />
               </Field>
@@ -732,6 +745,7 @@ export default function App() {
             <Field label="Thuật ngữ / yêu cầu riêng">
               <textarea
                 className={`${inputCls} h-20 resize-none`}
+                autoComplete="off"
                 value={glossary}
                 placeholder="Ví dụ: 'Invoice' → 'Hoá đơn'; văn phong trang trọng"
                 onChange={(e) => setGlossary(e.target.value)}

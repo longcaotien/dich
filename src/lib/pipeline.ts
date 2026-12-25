@@ -100,6 +100,17 @@ const abortCheck = (signal?: AbortSignal) => {
   if (signal?.aborted) throw new DOMException("Đã huỷ", "AbortError");
 };
 
+/** Chờ một bước của pdf.js; quá thời gian thì báo lỗi để bỏ qua trang thay vì treo cả job. */
+const STEP_MS = 60_000;
+function within<T>(p: Promise<T>, what: string): Promise<T> {
+  p.catch(() => {});
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} quá lâu`)), STEP_MS);
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 export async function translatePdf(input: PipelineInput): Promise<{ bytes: Uint8Array; report: Report }> {
   const { pdfjs, onProgress } = input;
   const signal = input.options.signal;
@@ -130,60 +141,78 @@ export async function translatePdf(input: PipelineInput): Promise<{ bytes: Uint8
   for (const [k, index] of targets.entries()) {
     abortCheck(signal);
     onProgress(4 + (k / targets.length) * 26, `Đang phân tích trang ${index + 1}…`);
-    const page = await source.getPage(index + 1);
-    const base = page.getViewport({ scale: 1 });
-    const scale = Math.min(2, Math.sqrt(4_000_000 / (base.width * base.height)));
-    const viewport = page.getViewport({ scale });
-    const canvas = input.createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    await page.render({ canvasContext: ctx, viewport, annotationMode: 0, intent: "print" }).promise;
-
-    const content = await page.getTextContent();
-    const styles = new Map<string, FontStyle>();
-    const styleOf = (name: string) => {
-      let s = styles.get(name);
-      if (!s) {
-        let real = "";
-        try {
-          real = page.commonObjs.get(name)?.name ?? "";
-        } catch {
-          /* font chưa sẵn sàng */
-        }
-        s = detectStyle(real, content.styles[name]?.fontFamily ?? "");
-        styles.set(name, s);
-      }
-      return s;
-    };
-
-    let graphics: PageGraphics = { rules: [], boxes: [], images: [] };
+    const pageNo = index + 1;
+    let page: any = null;
+    let canvas: any = null;
     try {
-      graphics = processPage(doc, libPages[index], null).graphics;
+      page = await within(source.getPage(pageNo), `Mở trang ${pageNo}`);
+      const base = page.getViewport({ scale: 1 });
+      // Chỉ cần màu nền/chữ để so sánh: độ phân giải thấp là đủ và nhanh hơn nhiều.
+      const scale = Math.min(1.5, Math.sqrt(1_500_000 / (base.width * base.height)));
+      const viewport = page.getViewport({ scale });
+      canvas = input.createCanvas(Math.ceil(viewport.width), Math.ceil(viewport.height));
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const task = page.render({ canvasContext: ctx, viewport, annotationMode: 0, intent: "print" });
+      try {
+        await within(task.promise, `Vẽ trang ${pageNo}`);
+      } catch (e) {
+        task.cancel();
+        throw e;
+      }
+
+      const content: any = await within(page.getTextContent(), `Đọc chữ trang ${pageNo}`);
+      const styles = new Map<string, FontStyle>();
+      const styleOf = (name: string) => {
+        let s = styles.get(name);
+        if (!s) {
+          let real = "";
+          try {
+            real = page.commonObjs.get(name)?.name ?? "";
+          } catch {
+            /* font chưa sẵn sàng */
+          }
+          s = detectStyle(real, content.styles[name]?.fontFamily ?? "");
+          styles.set(name, s);
+        }
+        return s;
+      };
+
+      let graphics: PageGraphics = { rules: [], boxes: [], images: [] };
+      try {
+        graphics = processPage(doc, libPages[index], null).graphics;
+      } catch (e) {
+        warn(`Trang ${pageNo}: không phân tích được đồ hoạ (${(e as Error).message}).`);
+      }
+      const annotations: any[] = await within(page.getAnnotations(), `Đọc chú thích trang ${pageNo}`);
+      const widgets: Rect[] = annotations
+        .filter((a: any) => a.subtype === "Widget" || a.subtype === "FreeText" || a.subtype === "Stamp")
+        .map((a: any) => ({
+          x0: Math.min(a.rect[0], a.rect[2]),
+          y0: Math.min(a.rect[1], a.rect[3]),
+          x1: Math.max(a.rect[0], a.rect[2]),
+          y1: Math.max(a.rect[1], a.rect[3]),
+        }));
+      formFields += annotations.filter((a: any) => a.subtype === "Widget").length;
+      images += graphics.images.length;
+
+      const items = (content.items as any[]).filter((i) => typeof i.str === "string") as RawItem[];
+      const { blocks, kept } = analyzePage(index, items, styleOf, graphics.rules.concat(graphics.boxes.flatMap(sides)), nextId);
+      nextId += blocks.length;
+
+      if (!items.some((i) => i.str.trim()))
+        warn(`Trang ${pageNo} không có lớp chữ (có thể là ảnh quét) – giữ nguyên, cần OCR trước khi dịch.`);
+
+      const colors = new Map(blocks.map((b) => [b.id, sampleColors(ctx, viewport, b)]));
+      const [vx0, vy0, vx1, vy1] = page.view;
+      data.push({ index, blocks, kept, graphics, widgets, view: { x0: vx0, y0: vy0, x1: vx1, y1: vy1 }, colors });
     } catch (e) {
-      warn(`Trang ${index + 1}: không phân tích được đồ hoạ (${(e as Error).message}).`);
+      if ((e as Error).name === "AbortError" || signal?.aborted) throw e;
+      // Một trang lỗi/treo: bỏ qua trang đó (giữ nguyên bản gốc) thay vì làm hỏng cả tài liệu.
+      warn(`Trang ${pageNo} bị bỏ qua vì lỗi khi phân tích (${(e as Error).message}).`);
+    } finally {
+      if (canvas) canvas.width = canvas.height = 1;
+      page?.cleanup?.();
     }
-    const annotations = await page.getAnnotations();
-    const widgets: Rect[] = annotations
-      .filter((a: any) => a.subtype === "Widget" || a.subtype === "FreeText" || a.subtype === "Stamp")
-      .map((a: any) => ({
-        x0: Math.min(a.rect[0], a.rect[2]),
-        y0: Math.min(a.rect[1], a.rect[3]),
-        x1: Math.max(a.rect[0], a.rect[2]),
-        y1: Math.max(a.rect[1], a.rect[3]),
-      }));
-    formFields += annotations.filter((a: any) => a.subtype === "Widget").length;
-    images += graphics.images.length;
-
-    const items = (content.items as any[]).filter((i) => typeof i.str === "string") as RawItem[];
-    const { blocks, kept } = analyzePage(index, items, styleOf, graphics.rules.concat(graphics.boxes.flatMap(sides)), nextId);
-    nextId += blocks.length;
-
-    if (!items.some((i) => i.str.trim()))
-      warn(`Trang ${index + 1} không có lớp chữ (có thể là ảnh quét) – giữ nguyên, cần OCR trước khi dịch.`);
-
-    const colors = new Map(blocks.map((b) => [b.id, sampleColors(ctx, viewport, b)]));
-    const [vx0, vy0, vx1, vy1] = page.view;
-    data.push({ index, blocks, kept, graphics, widgets, view: { x0: vx0, y0: vy0, x1: vx1, y1: vy1 }, colors });
-    canvas.width = canvas.height = 1;
   }
 
   /* ===== 2. Dịch ===== */
