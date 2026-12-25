@@ -153,7 +153,10 @@ export async function prepareLocal(
   status: Status
 ): Promise<Prepared> {
   if (src === tgt) throw new Error("Ngôn ngữ nguồn và đích đang giống nhau.");
-  if (engine === "auto" || engine === "browser") {
+  // Một số bản Chromium khác có khai báo Translator nhưng sập khi gọi: "Tự động" chỉ tin Chrome và Edge.
+  const brands: { brand: string }[] = (navigator as any).userAgentData?.brands ?? [];
+  const trusted = brands.some((b) => b.brand === "Google Chrome" || b.brand === "Microsoft Edge");
+  if ((engine === "auto" && trusted) || engine === "browser") {
     try {
       const ready = await builtin(src, tgt, signal, status);
       if (ready) return ready;
