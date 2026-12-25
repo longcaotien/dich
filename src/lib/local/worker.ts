@@ -1,13 +1,15 @@
-/** Chạy Transformers.js trong Web Worker để giao diện không bị đơ. */
+/** Chạy Transformers.js trong Web Worker để giao diện không bị đơ. Mỗi yêu cầu là MỘT câu. */
 import { pipeline } from "@huggingface/transformers";
 import type { Hop } from "./models";
 
-export type WorkerRequest = { hop: Hop; texts: string[] };
+export type WorkerRequest = { hop: Hop; text: string };
 export type WorkerReply =
   | { type: "download"; loaded: number; total: number }
-  | { type: "batch"; start: number; texts: string[] }
-  | { type: "done" }
-  | { type: "error"; message: string };
+  | { type: "result"; text: string }
+  /** lỗi riêng cho một câu: luồng chính sẽ giữ nguyên câu gốc và đi tiếp */
+  | { type: "error"; message: string }
+  /** không nạp được mô hình: dừng cả bước dịch */
+  | { type: "fatal"; message: string };
 
 const post = (m: WorkerReply) => self.postMessage(m);
 const loaded = new Map<string, Promise<any>>();
@@ -32,18 +34,28 @@ function load(model: string) {
   return p;
 }
 
-self.onmessage = async ({ data: { hop, texts } }: MessageEvent<WorkerRequest>) => {
+self.onmessage = async ({ data: { hop, text } }: MessageEvent<WorkerRequest>) => {
+  let translator: any;
   try {
-    const translator = await load(hop.model);
-    // Dịch từng câu: với bản q8, ghép nhiều câu dài ngắn khác nhau vào một lô làm chèn thêm chữ rác.
-    for (const [start, text] of texts.entries()) {
-      const out = await translator((hop.prefix ?? "") + text, {
-        ...(hop.src ? { src_lang: hop.src, tgt_lang: hop.tgt } : {}),
-        max_new_tokens: Math.min(512, 32 + text.length), // chặn mô hình lặp vô hạn
-      });
-      post({ type: "batch", start, texts: [(out as { translation_text: string }[])[0].translation_text] });
+    translator = await load(hop.model);
+  } catch (e) {
+    post({ type: "fatal", message: (e as Error).message });
+    return;
+  }
+  try {
+    // Giới hạn đầu ra theo số token thật của câu: mô hình không còn sinh đến hết ngân sách khi bị lặp.
+    let inTokens = Math.ceil(text.length / 3);
+    try {
+      inTokens = translator.tokenizer.encode(text).length;
+    } catch {
+      /* dùng ước lượng theo độ dài */
     }
-    post({ type: "done" });
+    const out = await translator((hop.prefix ?? "") + text, {
+      ...(hop.src ? { src_lang: hop.src, tgt_lang: hop.tgt } : {}),
+      max_new_tokens: Math.min(512, Math.ceil(inTokens * 2.5) + 16),
+      no_repeat_ngram_size: 4, // chống lặp cụm từ
+    });
+    post({ type: "result", text: (out as { translation_text: string }[])[0].translation_text });
   } catch (e) {
     post({ type: "error", message: (e as Error).message });
   }
