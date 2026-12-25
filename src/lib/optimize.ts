@@ -1,8 +1,44 @@
 /** Lớp tối ưu dùng chung cho mọi bộ máy dịch: bỏ qua, gộp trùng, nhớ đệm, tách câu. */
+import { cacheLoad, cacheStore, cacheTrim } from "./store";
 import type { TranslateItem, Translator } from "./translate";
 
 const cache = new Map<string, string>();
 const CACHE_LIMIT = 20_000;
+
+/* Bộ nhớ đệm được lưu xuống IndexedDB: tắt trang/mở lại, đoạn đã dịch
+   trước đó không bị dịch lại khi chạy tiếp. */
+let hydrated = false;
+let hydratePromise: Promise<void> | null = null;
+let saveTimer: ReturnType<typeof setTimeout> | null = null;
+const dirty = new Set<string>();
+
+function hydrate(): Promise<void> {
+  if (hydrated) return Promise.resolve();
+  hydratePromise ??= (async () => {
+    try {
+      for (const [k, v] of await cacheLoad(CACHE_LIMIT)) cache.set(k, v);
+    } catch {
+      /* không đọc được bộ nhớ đệm: dịch lại như bình thường */
+    }
+    hydrated = true;
+  })();
+  return hydratePromise;
+}
+
+function schedulePersist(key: string) {
+  dirty.add(key);
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    const keys = [...dirty];
+    dirty.clear();
+    for (const k of keys) {
+      const v = cache.get(k);
+      if (v !== undefined) void cacheStore(k, v);
+    }
+    if (cache.size > CACHE_LIMIT) void cacheTrim(CACHE_LIMIT);
+  }, 800);
+}
 
 /** Chuỗi không có chữ cái, hoặc chỉ là URL/e-mail → không cần dịch. */
 export function needsTranslation(text: string): boolean {
@@ -16,6 +52,7 @@ export function needsTranslation(text: string): boolean {
  */
 export function optimized(scope: string, core: Translator): Translator {
   return async (items, opts) => {
+    await hydrate();
     const prefix = JSON.stringify([scope, opts.sourceLang, opts.targetLang, opts.glossary ?? ""]);
     const keyOf = (it: TranslateItem) => `${prefix}|${it.max ?? ""}|${it.text}`;
     const result = new Map<number, string>();
@@ -39,6 +76,7 @@ export function optimized(scope: string, core: Translator): Translator {
       if (t === undefined) continue;
       if (cache.size >= CACHE_LIMIT) cache.delete(cache.keys().next().value!);
       cache.set(key, t);
+      schedulePersist(key);
       for (const it of group) result.set(it.id, t);
     }
     return result;
