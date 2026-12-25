@@ -136,47 +136,84 @@ export function builtinErrorMessage(r: Extract<BuiltinResult, { ok: false }>, sr
 
 /* ---------- 2. Transformers.js (OPUS-MT / M2M-100) ---------- */
 
-let worker: Worker | null = null;
+/** Không có phản hồi trong khoảng này → coi như câu đó bị treo. */
+const SENTENCE_IDLE_MS = 120_000;
 
-function runHop(hop: Hop, texts: string[], signal: AbortSignal | undefined, progress: (n: number) => void, status: Status) {
+let worker: Worker | null = null;
+const getWorker = () => (worker ??= new Worker(new URL("./worker.ts", import.meta.url), { type: "module" }));
+const dropWorker = () => {
+  worker?.terminate();
+  worker = null;
+};
+
+/**
+ * Dịch từng câu qua Worker. Câu nào lỗi hoặc treo quá lâu thì giữ nguyên bản gốc
+ * và đi tiếp, nên một câu xấu không làm đứng cả tài liệu. Huỷ là dừng ngay.
+ */
+function runHop(
+  hop: Hop,
+  texts: string[],
+  signal: AbortSignal | undefined,
+  progress: (n: number) => void,
+  status: Status
+) {
   return new Promise<string[]>((resolve, reject) => {
     if (signal?.aborted) return reject(aborted());
-    worker ??= new Worker(new URL("./worker.ts", import.meta.url), { type: "module" });
-    const w = worker;
     const out: string[] = [];
-    const finish = (error?: Error) => {
-      signal?.removeEventListener("abort", stop);
-      w.onmessage = w.onerror = null;
-      if (error) reject(error);
-      else resolve(out);
+    let idx = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let w: Worker | null = null;
+
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      signal?.removeEventListener("abort", onAbort);
+      if (w) w.onmessage = w.onerror = null;
     };
-    // Huỷ ngay: tắt worker (mô hình đã tải vẫn nằm trong bộ nhớ đệm trình duyệt)
-    const kill = () => {
-      w.terminate();
-      worker = null;
+    const fail = (e: Error) => {
+      cleanup();
+      dropWorker();
+      reject(e);
     };
-    const stop = () => {
-      kill();
-      finish(aborted());
+    function onAbort() {
+      fail(aborted());
+    }
+    const arm = () => {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(onStall, SENTENCE_IDLE_MS);
     };
-    signal?.addEventListener("abort", stop, { once: true });
-    w.onerror = (e) => {
-      kill();
-      finish(new Error(e.message || "Không chạy được mô hình trên trình duyệt này."));
+    const onStall = () => {
+      status("Có một câu dịch quá lâu, giữ nguyên bản gốc và tiếp tục…");
+      out.push(texts[idx]);
+      idx++;
+      progress(idx);
+      dropWorker(); // mô hình có thể đang kẹt: khởi động lại Worker cho câu sau
+      send();
     };
-    w.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
-      if (data.type === "download")
-        status(`Đang tải mô hình… ${(data.loaded / 1e6).toFixed(0)}/${(data.total / 1e6).toFixed(0)} MB`);
-      else if (data.type === "batch") {
-        out.splice(data.start, data.texts.length, ...data.texts);
-        progress(out.length);
-      } else if (data.type === "done") finish();
-      else {
-        kill();
-        finish(new Error(`Lỗi mô hình dịch: ${data.message}`));
+    const send = () => {
+      if (idx >= texts.length) {
+        cleanup();
+        return resolve(out);
       }
+      w = getWorker();
+      w.onerror = (e) => fail(new Error(e.message || "Không chạy được mô hình trên trình duyệt này."));
+      w.onmessage = ({ data }: MessageEvent<WorkerReply>) => {
+        arm();
+        if (data.type === "download") {
+          status(`Đang tải mô hình… ${(data.loaded / 1e6).toFixed(0)}/${(data.total / 1e6).toFixed(0)} MB`);
+          return;
+        }
+        if (data.type === "fatal") return fail(new Error(`Lỗi mô hình dịch: ${data.message}`));
+        out.push(data.type === "result" ? data.text : texts[idx]);
+        idx++;
+        progress(idx);
+        send();
+      };
+      arm();
+      w.postMessage({ hop, text: texts[idx] } satisfies WorkerRequest);
     };
-    w.postMessage({ hop, texts } satisfies WorkerRequest);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    send();
   });
 }
 

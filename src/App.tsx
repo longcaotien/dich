@@ -313,7 +313,7 @@ export default function App() {
         );
       };
       armWatchdog();
-      const bootTimer = setTimeout(() => finish(() => reject(new WorkerBootError())), 10_000);
+      const bootTimer = setTimeout(() => finish(() => reject(new WorkerBootError())), 30_000);
       pendingReject.current = (e) => finish(() => reject(e));
       w.onmessage = ({ data }: MessageEvent<WorkerOut>) => {
         armWatchdog();
@@ -334,12 +334,19 @@ export default function App() {
   const runOnMainThread = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
     const controller = new AbortController();
     abort.current = controller;
-    return executeJob(
+    const outcome = await executeJob(
       cfg,
       (w, h) => Object.assign(document.createElement("canvas"), { width: w, height: h }),
       onProgress,
       controller.signal
     );
+    // Đã bấm huỷ trong lúc chạy: không được coi là hoàn tất.
+    if (controller.signal.aborted) {
+      const e = new Error("Đã huỷ");
+      e.name = "AbortError";
+      throw e;
+    }
+    return outcome;
   };
 
   const runJob = async (cfg: JobConfig, onProgress: (percent: number, message: string) => void) => {
